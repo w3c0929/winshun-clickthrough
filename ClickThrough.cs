@@ -421,7 +421,7 @@ namespace ClickThrough
             finally { Native.CloseHandle(p); }
         }
 
-        static bool Cloaked(IntPtr h)
+        public static bool Cloaked(IntPtr h)
         {
             int v;
             return Native.DwmGetWindowAttribute(h, 14, out v, sizeof(int)) == 0 && v != 0;
@@ -812,7 +812,30 @@ namespace ClickThrough
         const int WM_MOUSEMOVE = 0x0200;
         const int WM_MOUSEWHEEL = 0x020A, WM_MOUSEHWHEEL = 0x020E;
 
-        static void Log(string text) { Console.Error.WriteLine("clickthrough: " + text); }
+        static void Log(string text)
+        {
+            Console.Error.WriteLine("clickthrough: " + text);
+            // Tests read the decisions from a file: CLICKTHROUGH_LOG names one.
+            // Set by the test harness only; nothing in WinShun sets it.
+            try
+            {
+                string path = Environment.GetEnvironmentVariable("CLICKTHROUGH_LOG");
+                if (!string.IsNullOrEmpty(path)) File.AppendAllText(path, "clickthrough: " + text + "\r\n");
+            }
+            catch { }
+        }
+
+        // For a test driving the hook only: written to CLICKTHROUGH_LOG alone,
+        // so a click never costs the journal an entry otherwise.
+        static void LogDrill(string text)
+        {
+            try
+            {
+                string path = Environment.GetEnvironmentVariable("CLICKTHROUGH_LOG");
+                if (!string.IsNullOrEmpty(path)) File.AppendAllText(path, "clickthrough: " + text + "\r\n");
+            }
+            catch { }
+        }
 
         public int Run()
         {
@@ -1383,7 +1406,7 @@ namespace ClickThrough
                                 bool clickThrough = (Native.GetWindowLongPtr(th, -20).ToInt64() & 0x80000) != 0
                                     && Native.GetLayeredWindowAttributes(th, out color, out alpha, out flags)
                                     && (flags & 2) != 0 && alpha == 0;
-                                if (!clickThrough) return Native.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+                                if (!clickThrough) { if (down) LogDrill("drill: down over surface, not transparent (alpha/layered off)"); return Native.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam); }
                                 if (move)
                                 {
                                     int now = Environment.TickCount;
@@ -1392,6 +1415,7 @@ namespace ClickThrough
                                     m_lastHoverTick = now;
                                 }
                                 IntPtr below = WindowBelow(target, info.pt);
+                                if (down) LogDrill("drill: down at " + info.pt.X + "," + info.pt.Y + " below=" + (below == IntPtr.Zero ? "zero" : Ct.ClassName(below.ToInt64())));
                                 if (below != IntPtr.Zero)
                                 {
                                     // A popup menu belongs to the window below:
@@ -1399,6 +1423,18 @@ namespace ClickThrough
                                     // menu in charge until it is dismissed.
                                     if (MenuOpen() || LeavePointerAlone(below))
                                         return Native.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+                                    // The desktop neither: a click that reaches it
+                                    // activates it on its own. Taking the foreground
+                                    // here, between the two clicks of a double click
+                                    // or during a rubber-band drag, made Explorer drop
+                                    // the press (icons never selected, This PC not
+                                    // opened; it worked only when the desktop was
+                                    // current already, so it came and went).
+                                    if (IsDesktop(below))
+                                    {
+                                        if (down) Log("hook: the desktop is below, its own click activates it");
+                                        return Native.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+                                    }
                                     // Mouse, wheel or hover: the window below becomes
                                     // current, so clicks, typing and scrolling all act
                                     // on it without a preliminary focus click. The wheel
@@ -1471,7 +1507,11 @@ namespace ClickThrough
         // The window directly below the click-through window at `pt`, or zero
         // when another window is above the click-through surface (do not steal
         // its focus). Top-level windows are walked in Z order; the overlay and
-        // the tracked window mark the click-through surface.
+        // the tracked window mark the click-through surface. Cloaked windows
+        // are not there as far as the mouse goes — the shell keeps full-screen
+        // hosts (Windows.UI.Core.CoreWindow) visible but cloaked above the
+        // desktop, and taking one for the window below meant activating a
+        // window that takes no click, mid-click, over the desktop.
         IntPtr WindowBelow(long target, Native.POINT pt)
         {
             IntPtr th = new IntPtr(target);
@@ -1480,6 +1520,7 @@ namespace ClickThrough
             Native.EnumWindows(delegate(IntPtr h, IntPtr l)
             {
                 if (!Native.IsWindowVisible(h)) return true;
+                if (Ct.Cloaked(h)) return true;
                 Native.RECT r;
                 if (!Native.GetWindowRect(h, out r)) return true;
                 if (pt.X >= r.Left && pt.X < r.Right && pt.Y >= r.Top && pt.Y < r.Bottom) hits.Add(h);
